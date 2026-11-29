@@ -21,9 +21,11 @@
 #include "muse_glue.h"
 #endif
 
-void app_main(void) {
+void app_main(void) 
+{
 #if CONFIG_HOMEHUB_SUPPORT_BUG_REPORT
-    if (!diagnostic_log_init()) {
+    if (!diagnostic_log_init())
+    {
         ESP_LOGW("link.main",
                  "support log capture disabled: PSRAM unavailable");
     }
