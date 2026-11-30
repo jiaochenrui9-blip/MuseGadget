@@ -16,9 +16,9 @@
 
 /*
  * 立创·实战派 ESP32-S3 (LCKFB-SZPI-ESP32-S3-VA)：
- * 移植进行中：已完成主 I2C/PCA9557（第 2 步）、ST7789/LVGL 显示（第 3 步）、
+ * 已完成主 I2C/PCA9557（第 2 步）、ST7789/LVGL 显示（第 3 步）、
  * FT6336 触摸与横屏坐标变换（第 4 步）、I2S/ES8311/ES7210 音频与功放控制（第 5 步）
- * 以及 BOOT 按键轮询；深度睡眠关机回调尚未实现。
+ * 以及 BOOT 按键交互、轻睡中断等待与深度睡眠关机唤醒（第 6 步）。
  */
 #include "driver/i2c_master.h"
 #include "driver/i2s_std.h"
@@ -31,8 +31,10 @@
 #include "esp_lcd_panel_vendor.h"
 #include "esp_log.h"
 #include "esp_lv_adapter.h"
+#include "esp_sleep.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
 
 #include "muse_audio.h"
 #include "muse_board.h"
@@ -195,6 +197,8 @@ static esp_err_t init(void)
 
     /* 初始化 BOOT 按键（低电平有效，启用内部上拉与软件消抖） */
     ESP_RETURN_ON_ERROR(muse_gpio_button_init(&s_talk, TALK_GPIO), TAG, "talk button init failed");
+    /* 从深度睡眠按 BOOT 唤醒时手指可能尚未松开，先同步当前物理状态避免误判为一次新按下 */
+    s_talk.pressed = (gpio_get_level(TALK_GPIO) == 0);
 
     ESP_LOGI(TAG, "I2C0, PCA9557 (0x%02X), FT6336 (0x%02X) and BOOT button initialized",
              EXP_ADDR, TOUCH_ADDR);
@@ -627,6 +631,46 @@ static unsigned poll_buttons(void)
     return muse_gpio_button_poll(&s_talk);
 }
 
+/* 息屏暂停渲染时阻塞等待 BOOT 键电平中断唤醒，避免定时轮询空转 */
+static void wait_buttons(int timeout_ms)
+{
+    muse_gpio_button_t *const btns[] =
+    {
+        &s_talk,
+    };
+    muse_gpio_buttons_wait(btns, 1, timeout_ms);
+}
+
+/*
+ * 深度睡眠关机：
+ * 实战派无独立电源管理芯片与断电开关，关闭背光、屏幕与功放后进入 Deep Sleep，
+ * 通过 RTC GPIO0（BOOT 键）低电平触发 EXT0 外部唤醒并重新启动。
+ */
+static esp_err_t power_off(void)
+{
+    set_brightness(0);
+    if (s_panel != NULL)
+    {
+        esp_lcd_panel_disp_on_off(s_panel, false);
+        esp_lcd_panel_disp_sleep(s_panel, true);
+    }
+
+    /* PCA9557 不会随 ESP32 深睡而复位，必须显式关闭功放并拉高取消屏幕片选 */
+    exp_set(EXP_PIN_PA_EN, false);
+    exp_set(EXP_PIN_LCD_CS, true);
+
+    /* 若此时 BOOT 键仍处于按下状态，先等待松手，防止刚开启低电平唤醒就立即被重新唤醒 */
+    while (gpio_get_level(TALK_GPIO) == 0)
+    {
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+
+    ESP_RETURN_ON_ERROR(esp_sleep_enable_ext0_wakeup(TALK_GPIO, 0), TAG, "ext0 wakeup config failed");
+    ESP_LOGI(TAG, "entering deep sleep, press BOOT to wake");
+    esp_deep_sleep_start();
+    return ESP_FAIL;
+}
+
 static const muse_board_t s_board =
 {
     .name = "LCKFB SZPI ESP32-S3",
@@ -635,7 +679,9 @@ static const muse_board_t s_board =
     .round = false,
     .touch = true,
     .diagonal_in = 2.0f,
+    /* BOOT 为板上唯一用户按键，aux_button 同步设为 "boot" 避免设置页关机说明出现 (null) */
     .talk_button = "boot",
+    .aux_button = "boot",
     .talk_hint =
     {
         LV_ALIGN_TOP_LEFT,
@@ -654,6 +700,8 @@ static const muse_board_t s_board =
     .mic_slot = -1,         /* 左右双硅麦混音为单声道 */
     .set_mic_gain = set_mic_gain,
     .poll_buttons = poll_buttons,
+    .wait_buttons = wait_buttons,
+    .power_off = power_off,
 };
 
 /* Home Link 的 app_main 通过此入口获取当前板级描述结构体 (main/main.c) */
