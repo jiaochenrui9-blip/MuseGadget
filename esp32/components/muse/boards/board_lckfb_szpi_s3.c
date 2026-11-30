@@ -16,9 +16,8 @@
 
 /*
  * 立创·实战派 ESP32-S3 (LCKFB-SZPI-ESP32-S3-VA)：
- * 移植进行中：已完成主 I2C 总线与 PCA9557 IO 扩展初始化（第 2 步）、
- * ST7789 屏幕与 LVGL 显示接入（第 3 步），
- * 触摸、音频、按键与关机回调尚未实现，当前固件仍不可烧录运行。
+ * 移植进行中：已完成主 I2C/PCA9557（第 2 步）、ST7789/LVGL 显示（第 3 步）
+ * 以及 BOOT 按键轮询（提前接入以便上板亮屏验证）；触摸、音频与关机回调尚未实现。
  */
 #include "driver/i2c_master.h"
 #include "driver/ledc.h"
@@ -69,7 +68,7 @@ static const char *TAG = "board";
 #define LCD_RST             GPIO_NUM_NC     /* 屏幕 RST 接整板 EN，无独立复位脚，reset() 走 SWRESET */
 #define LCD_BL              GPIO_NUM_42     /* 背光经 1k 驱动 PMOS Q2，低电平点亮，有 10k 上拉 */
 #define LCD_PCLK_HZ         (40 * 1000 * 1000)  /* 40 MHz SPI 时钟 */
-#define LCD_SPI_MODE        2               /* 面板 SPI 模式 2 */
+#define LCD_SPI_MODE        2               /* 实战派 ST7789 面板固定使用 SPI Mode 2 (CPOL=1, CPHA=0) */
 #define DRAW_BUF_LINES      32              /* LVGL 条带双缓冲高度（每块 320*32*2 = 20 KB，放内部 SRAM） */
 
 #define BL_LEDC_TIMER       LEDC_TIMER_0
@@ -77,6 +76,9 @@ static const char *TAG = "board";
 #define BL_LEDC_DUTY_RES    LEDC_TIMER_10_BIT
 #define BL_LEDC_MAX_DUTY    ((1u << 10) - 1)    /* 10-bit 最大占空比 1023 */
 #define BL_LEDC_FREQ_HZ     20000               /* 20 kHz PWM，避免频闪与人耳噪声 */
+
+/* ---- 用户按键 ---- */
+#define TALK_GPIO           GPIO_NUM_0          /* SW2 = BOOT 键，低电平有效，板上唯一用户按键 */
 
 static i2c_master_bus_handle_t s_i2c;
 static i2c_master_dev_handle_t s_exp;
@@ -87,6 +89,7 @@ static SemaphoreHandle_t s_exp_lock;
  */
 static uint8_t s_exp_out;
 static esp_lcd_panel_handle_t s_panel;
+static muse_gpio_button_t s_talk;
 
 /* 向主 I2C 总线挂载一个 7 位地址从设备 */
 static esp_err_t i2c_add_device(uint8_t addr, i2c_master_dev_handle_t *dev)
@@ -166,7 +169,10 @@ static esp_err_t init(void)
     ESP_RETURN_ON_ERROR(exp_write_reg(EXP_REG_OUT, s_exp_out), TAG, "pca9557 out init failed");
     ESP_RETURN_ON_ERROR(exp_write_reg(EXP_REG_CONFIG, EXP_DIR_CONFIG), TAG, "pca9557 dir init failed");
 
-    ESP_LOGI(TAG, "I2C0 and PCA9557 (0x%02X) initialized", EXP_ADDR);
+    /* 初始化 BOOT 按键（低电平有效，启用内部上拉与软件消抖） */
+    ESP_RETURN_ON_ERROR(muse_gpio_button_init(&s_talk, TALK_GPIO), TAG, "talk button init failed");
+
+    ESP_LOGI(TAG, "I2C0, PCA9557 (0x%02X) and BOOT button initialized", EXP_ADDR);
     return ESP_OK;
 }
 
@@ -250,7 +256,18 @@ static lv_display_t *display_start(lv_indev_t **touch)
         return NULL;
     }
 
-    /* 发任何 SPI 命令前，先通过 PCA9557 拉低 IO0 选中屏幕（SPI3 仅挂屏幕，保持常选） */
+    /*
+     * 关键时序（实战派硬件特有）：
+     * 必须先调用 esp_lcd_panel_reset()，再通过 PCA9557 拉低 IO0 选中屏幕，最后调用 esp_lcd_panel_init()。
+     * 原因：SPI Mode 2 空闲时钟为高电平（CPOL=1），reset 时的首次 SPI 传输在 CS=1（未选中）状态下完成，
+     * 恰好把 SCLK 稳定到高电平；若提前拉低 CS，SCLK 从 0 跳到 1 会被屏幕误认作 1 个时钟沿导致移位错位。
+     */
+    if (esp_lcd_panel_reset(s_panel) != ESP_OK)
+    {
+        ESP_LOGE(TAG, "st7789 panel reset failed");
+        return NULL;
+    }
+
     if (exp_set(EXP_PIN_LCD_CS, false) != ESP_OK)
     {
         ESP_LOGE(TAG, "pca9557 lcd cs assert failed");
@@ -258,8 +275,7 @@ static lv_display_t *display_start(lv_indev_t **touch)
     }
 
     /* 面板初始化与方向配置：原生 240x320 经硬件 swap_xy + mirror_x 转为 320x240 横屏 */
-    if (esp_lcd_panel_reset(s_panel) != ESP_OK ||
-        esp_lcd_panel_init(s_panel) != ESP_OK ||
+    if (esp_lcd_panel_init(s_panel) != ESP_OK ||
         esp_lcd_panel_invert_color(s_panel, true) != ESP_OK ||
         esp_lcd_panel_swap_xy(s_panel, true) != ESP_OK ||
         esp_lcd_panel_mirror(s_panel, true, false) != ESP_OK ||
@@ -348,6 +364,12 @@ static void display_pause(bool pause)
     }
 }
 
+/* 轮询 BOOT 键消抖状态，返回 MUSE_BTN_TALK_* 边沿事件 */
+static unsigned poll_buttons(void)
+{
+    return muse_gpio_button_poll(&s_talk);
+}
+
 static const muse_board_t s_board =
 {
     .name = "LCKFB SZPI ESP32-S3",
@@ -356,6 +378,13 @@ static const muse_board_t s_board =
     .round = false,
     .touch = true,
     .diagonal_in = 2.0f,
+    .talk_button = "boot",
+    .talk_hint =
+    {
+        LV_ALIGN_TOP_LEFT,
+        8,
+        8,
+    },
     .frame_ms = 40,
     .init = init,
     .display_start = display_start,
@@ -364,6 +393,7 @@ static const muse_board_t s_board =
     .set_brightness = set_brightness,
     .panel_sleep = panel_sleep,
     .display_pause = display_pause,
+    .poll_buttons = poll_buttons,
 };
 
 /* Home Link 的 app_main 通过此入口获取当前板级描述结构体 (main/main.c) */
