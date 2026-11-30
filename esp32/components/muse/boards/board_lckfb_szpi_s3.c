@@ -16,8 +16,8 @@
 
 /*
  * 立创·实战派 ESP32-S3 (LCKFB-SZPI-ESP32-S3-VA)：
- * 移植进行中：已完成主 I2C/PCA9557（第 2 步）、ST7789/LVGL 显示（第 3 步）
- * 以及 BOOT 按键轮询（提前接入以便上板亮屏验证）；触摸、音频与关机回调尚未实现。
+ * 移植进行中：已完成主 I2C/PCA9557（第 2 步）、ST7789/LVGL 显示（第 3 步）、
+ * FT6336 触摸与横屏坐标变换（第 4 步）以及 BOOT 按键轮询；音频与关机回调尚未实现。
  */
 #include "driver/i2c_master.h"
 #include "driver/ledc.h"
@@ -39,7 +39,7 @@ static const char *TAG = "board";
 /* ---- I2C 总线与 PCA9557 IO 扩展 ---- */
 #define I2C_SDA             GPIO_NUM_1      /* 主 I2C 数据线：共用挂载 PCA9557、触摸、ES8311、ES7210 等 */
 #define I2C_SCL             GPIO_NUM_2      /* 主 I2C 时钟线（板上已有 1 kΩ 硬件上拉） */
-#define I2C_FREQ_HZ         100000          /* 标准模式 100 kHz */
+#define I2C_FREQ_HZ         400000          /* 快速模式 400 kHz（PCA9557/FT6336/ES8311/ES7210 均支持） */
 
 #define EXP_ADDR            0x19            /* PCA9557 7 位地址（A0 上拉，A1、A2 接地） */
 #define EXP_REG_OUT         0x01            /* Register 1：8 位输出电平寄存器 */
@@ -67,7 +67,7 @@ static const char *TAG = "board";
 #define LCD_DC              GPIO_NUM_39     /* 命令/数据切换脚 */
 #define LCD_RST             GPIO_NUM_NC     /* 屏幕 RST 接整板 EN，无独立复位脚，reset() 走 SWRESET */
 #define LCD_BL              GPIO_NUM_42     /* 背光经 1k 驱动 PMOS Q2，低电平点亮，有 10k 上拉 */
-#define LCD_PCLK_HZ         (40 * 1000 * 1000)  /* 40 MHz SPI 时钟 */
+#define LCD_PCLK_HZ         (80 * 1000 * 1000)  /* 80 MHz SPI 时钟（整屏传输约 15.4 ms，花屏可降至 60 MHz） */
 #define LCD_SPI_MODE        2               /* 实战派 ST7789 面板固定使用 SPI Mode 2 (CPOL=1, CPHA=0) */
 #define DRAW_BUF_LINES      32              /* LVGL 条带双缓冲高度（每块 320*32*2 = 20 KB，放内部 SRAM） */
 
@@ -77,11 +77,17 @@ static const char *TAG = "board";
 #define BL_LEDC_MAX_DUTY    ((1u << 10) - 1)    /* 10-bit 最大占空比 1023 */
 #define BL_LEDC_FREQ_HZ     20000               /* 20 kHz PWM，避免频闪与人耳噪声 */
 
+/* ---- 触摸芯片 FT6336 ---- */
+#define TOUCH_ADDR          0x38            /* FT6336 7 位 I2C 地址（挂在主 I2C0，无独立 INT/RST 脚） */
+#define TOUCH_REG_TD_STATUS 0x02            /* 触摸点数寄存器（低 4 位为当前有效点数，0~2） */
+#define TOUCH_REG_P1        0x03            /* 第 1 触摸点坐标起始寄存器（XH, XL, YH, YL 共 4 字节） */
+
 /* ---- 用户按键 ---- */
 #define TALK_GPIO           GPIO_NUM_0          /* SW2 = BOOT 键，低电平有效，板上唯一用户按键 */
 
 static i2c_master_bus_handle_t s_i2c;
 static i2c_master_dev_handle_t s_exp;
+static i2c_master_dev_handle_t s_touch_dev;
 static SemaphoreHandle_t s_exp_lock;
 /*
  * PCA9557 没有类似 STM32 BSRR 的单脚置位/复位寄存器，每次写 Register 1 都会同时覆盖全部 8 个引脚。
@@ -169,19 +175,85 @@ static esp_err_t init(void)
     ESP_RETURN_ON_ERROR(exp_write_reg(EXP_REG_OUT, s_exp_out), TAG, "pca9557 out init failed");
     ESP_RETURN_ON_ERROR(exp_write_reg(EXP_REG_CONFIG, EXP_DIR_CONFIG), TAG, "pca9557 dir init failed");
 
+    /* 挂载 FT6336 触摸芯片到主 I2C 总线（RESET 接整板 EN，无独立复位脚和中断脚） */
+    ESP_RETURN_ON_ERROR(i2c_add_device(TOUCH_ADDR, &s_touch_dev), TAG, "ft6336 add failed");
+
     /* 初始化 BOOT 按键（低电平有效，启用内部上拉与软件消抖） */
     ESP_RETURN_ON_ERROR(muse_gpio_button_init(&s_talk, TALK_GPIO), TAG, "talk button init failed");
 
-    ESP_LOGI(TAG, "I2C0, PCA9557 (0x%02X) and BOOT button initialized", EXP_ADDR);
+    ESP_LOGI(TAG, "I2C0, PCA9557 (0x%02X), FT6336 (0x%02X) and BOOT button initialized",
+             EXP_ADDR, TOUCH_ADDR);
     return ESP_OK;
 }
 
-/* 初始化背光 LEDC、SPI3 总线、ST7789 面板，并注册启动 LVGL 适配层 */
+/* 从 FT6336 指定寄存器连续读取 n 字节 */
+static esp_err_t touch_read_regs(uint8_t reg, uint8_t *buf, size_t n)
+{
+    return i2c_master_transmit_receive(s_touch_dev, &reg, 1, buf, n, 50);
+}
+
+/*
+ * LVGL 指针输入设备轮询回调：
+ * 实战派 FT6336 未接 EINT 中断脚，由 LVGL 后台任务定时轮询读取。
+ * 原生面板为 240x320 竖屏，显示端通过 swap_xy + mirror_x 转为 320x240 横屏，
+ * 因此触摸原始坐标 (raw_x, raw_y) 做“先镜像 X、再交换 X/Y”变换：
+ *   x = raw_y                   (0 ~ 319)
+ *   y = (LCD_V_RES - 1) - raw_x (0 ~ 239)
+ */
+static void touch_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
+{
+    (void)indev;
+    data->state = LV_INDEV_STATE_RELEASED;
+
+    /* 一次连续读取 0x02(TD_STATUS) 与 0x03~0x06(P1 坐标)，减少 I2C 事务开销 */
+    uint8_t buf[5];
+    if (touch_read_regs(TOUCH_REG_TD_STATUS, buf, sizeof(buf)) != ESP_OK)
+    {
+        return;
+    }
+
+    uint8_t points = buf[0] & 0x0F;
+    if (points == 0 || points > 2)
+    {
+        return;
+    }
+
+    int raw_x = ((buf[1] & 0x0F) << 8) | buf[2];
+    int raw_y = ((buf[3] & 0x0F) << 8) | buf[4];
+
+    int x = raw_y;
+    int y = (LCD_V_RES - 1) - raw_x;
+
+    /* 边界钳位，防止偶发异常坐标越界 */
+    if (x < 0)
+    {
+        x = 0;
+    }
+    else if (x >= LCD_H_RES)
+    {
+        x = LCD_H_RES - 1;
+    }
+
+    if (y < 0)
+    {
+        y = 0;
+    }
+    else if (y >= LCD_V_RES)
+    {
+        y = LCD_V_RES - 1;
+    }
+
+    data->point.x = x;
+    data->point.y = y;
+    data->state = LV_INDEV_STATE_PRESSED;
+}
+
+/* 初始化背光 LEDC、SPI3 总线、ST7789 面板与 FT6336 触摸，并启动 LVGL 适配层 */
 static lv_display_t *display_start(lv_indev_t **touch)
 {
     if (touch != NULL)
     {
-        *touch = NULL;  /* 触摸 FT6336 留到第 4 步接入 */
+        *touch = NULL;
     }
 
     /* 1. 背光 PWM：GPIO42 接 PMOS 低电平点亮，开启硬件反相后 duty=0 即熄灭、1023 即最亮 */
@@ -312,13 +384,34 @@ static lv_display_t *display_start(lv_indev_t **touch)
         .tear_avoid_mode = ESP_LV_ADAPTER_TEAR_AVOID_MODE_NONE,
     };
     lv_display_t *disp = esp_lv_adapter_register_display(&disp_cfg);
-    if (disp == NULL || esp_lv_adapter_start() != ESP_OK)
+    if (disp == NULL)
     {
-        ESP_LOGE(TAG, "lvgl display register/start failed");
+        ESP_LOGE(TAG, "lvgl display register failed");
         return NULL;
     }
 
-    ESP_LOGI(TAG, "ST7789 (%dx%d) and LVGL started", LCD_H_RES, LCD_V_RES);
+    /* 6. 注册 LVGL 指针输入设备，按默认周期轮询 FT6336 */
+    lv_indev_t *indev = lv_indev_create();
+    if (indev == NULL)
+    {
+        ESP_LOGE(TAG, "lvgl touch indev create failed");
+        return NULL;
+    }
+    lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
+    lv_indev_set_display(indev, disp);
+    lv_indev_set_read_cb(indev, touch_read_cb);
+    if (touch != NULL)
+    {
+        *touch = indev;
+    }
+
+    if (esp_lv_adapter_start() != ESP_OK)
+    {
+        ESP_LOGE(TAG, "lvgl adapter start failed");
+        return NULL;
+    }
+
+    ESP_LOGI(TAG, "ST7789 (%dx%d), FT6336 touch and LVGL started", LCD_H_RES, LCD_V_RES);
     return disp;
 }
 
