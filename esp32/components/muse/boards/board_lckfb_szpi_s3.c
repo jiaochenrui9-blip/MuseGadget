@@ -17,12 +17,15 @@
 /*
  * 立创·实战派 ESP32-S3 (LCKFB-SZPI-ESP32-S3-VA)：
  * 移植进行中：已完成主 I2C/PCA9557（第 2 步）、ST7789/LVGL 显示（第 3 步）、
- * FT6336 触摸与横屏坐标变换（第 4 步）以及 BOOT 按键轮询；音频与关机回调尚未实现。
+ * FT6336 触摸与横屏坐标变换（第 4 步）、I2S/ES8311/ES7210 音频与功放控制（第 5 步）
+ * 以及 BOOT 按键轮询；深度睡眠关机回调尚未实现。
  */
 #include "driver/i2c_master.h"
+#include "driver/i2s_std.h"
 #include "driver/ledc.h"
 #include "driver/spi_master.h"
 #include "esp_check.h"
+#include "esp_codec_dev_defaults.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_panel_vendor.h"
@@ -31,6 +34,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 
+#include "muse_audio.h"
 #include "muse_board.h"
 #include "muse_mem.h"
 
@@ -81,6 +85,17 @@ static const char *TAG = "board";
 #define TOUCH_ADDR          0x38            /* FT6336 7 位 I2C 地址（挂在主 I2C0，无独立 INT/RST 脚） */
 #define TOUCH_REG_TD_STATUS 0x02            /* 触摸点数寄存器（低 4 位为当前有效点数，0~2） */
 #define TOUCH_REG_P1        0x03            /* 第 1 触摸点坐标起始寄存器（XH, XL, YH, YL 共 4 字节） */
+
+/* ---- 音频 I2S 与 ES8311 / ES7210 ---- */
+#define I2S_MCLK            GPIO_NUM_38     /* 主时钟（256 * 采样率，供 ES8311 与 ES7210 共用） */
+#define I2S_BCLK            GPIO_NUM_14     /* 位时钟 */
+#define I2S_WS              GPIO_NUM_13     /* 帧同步 / 左右声道时钟 */
+#define I2S_DOUT            GPIO_NUM_45     /* 放音数据：ESP32 -> ES8311 DSDIN */
+#define I2S_DIN             GPIO_NUM_12     /* 录音数据：ES7210 SDOUT1 -> ESP32 */
+
+#define ES8311_ADDR         ES8311_CODEC_DEFAULT_ADDR   /* 8 位写地址 0x30（7 位 0x18，CE 接地） */
+#define ES7210_ADDR         0x82                        /* 8 位写地址 0x82（7 位 0x41，AD0 上拉、AD1 下拉） */
+#define SPK_PA_PIN          1                           /* 逻辑引脚号，由 s_exp_gpio 转发至 PCA9557 IO1 */
 
 /* ---- 用户按键 ---- */
 #define TALK_GPIO           GPIO_NUM_0          /* SW2 = BOOT 键，低电平有效，板上唯一用户按键 */
@@ -457,6 +472,155 @@ static void display_pause(bool pause)
     }
 }
 
+/*
+ * 自定义音频功放 GPIO 接口：
+ * 实战派 NS4150B 功放的使能脚（PA_EN）接在 PCA9557 IO1，而不是 ESP32 原生 GPIO。
+ * 将该接口传给 ES8311 驱动后，上层 open/close 扬声器时会自动通过 I2C 开关功放。
+ */
+static int exp_gpio_setup(int16_t gpio, audio_gpio_dir_t dir, audio_gpio_mode_t mode)
+{
+    (void)gpio;
+    (void)dir;
+    (void)mode;
+    /* init() 已将 PCA9557 IO1 配置为输出且默认拉低关闭，此处直接返回成功 */
+    return ESP_CODEC_DEV_OK;
+}
+
+static int exp_gpio_set(int16_t gpio, bool high)
+{
+    (void)gpio;
+    return exp_set(EXP_PIN_PA_EN, high) == ESP_OK ? ESP_CODEC_DEV_OK : ESP_CODEC_DEV_WRITE_FAIL;
+}
+
+static bool exp_gpio_get(int16_t gpio)
+{
+    (void)gpio;
+    xSemaphoreTake(s_exp_lock, portMAX_DELAY);
+    bool high = (s_exp_out & EXP_PIN_PA_EN) != 0;
+    xSemaphoreGive(s_exp_lock);
+    return high;
+}
+
+static const audio_codec_gpio_if_t s_exp_gpio =
+{
+    .setup = exp_gpio_setup,
+    .set = exp_gpio_set,
+    .get = exp_gpio_get,
+};
+
+/*
+ * 初始化全双工 I2S0 总线与双音频芯片（ES8311 放音 + ES7210 双麦录音）：
+ * 按 muse_board_t 契约仅创建句柄，不在此处调用 esp_codec_dev_open()，由上层 muse_audio 统一开关。
+ */
+static esp_err_t audio_init(esp_codec_dev_handle_t *spk, esp_codec_dev_handle_t *mic)
+{
+    /* 1. 建立 I2S0 全双工标准模式通道（16 kHz / 16-bit / 双声道 Philips 模式） */
+    i2s_chan_handle_t tx = NULL;
+    i2s_chan_handle_t rx = NULL;
+    i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
+    chan_cfg.auto_clear = true;     /* DMA 发送队列空时自动发 0 静音，避免杂音 */
+    ESP_RETURN_ON_ERROR(i2s_new_channel(&chan_cfg, &tx, &rx), TAG, "i2s channel new failed");
+
+    const i2s_std_config_t std_cfg =
+    {
+        .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(MUSE_AUDIO_RATE),
+        .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO),
+        .gpio_cfg =
+        {
+            .mclk = I2S_MCLK,
+            .bclk = I2S_BCLK,
+            .ws = I2S_WS,
+            .dout = I2S_DOUT,
+            .din = I2S_DIN,
+        },
+    };
+    ESP_RETURN_ON_ERROR(i2s_channel_init_std_mode(tx, &std_cfg), TAG, "i2s tx init failed");
+    ESP_RETURN_ON_ERROR(i2s_channel_init_std_mode(rx, &std_cfg), TAG, "i2s rx init failed");
+    ESP_RETURN_ON_ERROR(i2s_channel_enable(tx), TAG, "i2s tx enable failed");
+    ESP_RETURN_ON_ERROR(i2s_channel_enable(rx), TAG, "i2s rx enable failed");
+
+    /* 2. 第 1 层零件：共享 I2S 数据接口 + 两颗芯片各自的 I2C 控制接口 */
+    audio_codec_i2s_cfg_t i2s_cfg =
+    {
+        .port = I2S_NUM_0,
+        .rx_handle = rx,
+        .tx_handle = tx,
+    };
+    const audio_codec_data_if_t *data_if = audio_codec_new_i2s_data(&i2s_cfg);
+
+    audio_codec_i2c_cfg_t es8311_i2c =
+    {
+        .port = I2C_NUM_0,
+        .addr = ES8311_ADDR,
+        .bus_handle = s_i2c,
+    };
+    const audio_codec_ctrl_if_t *es8311_ctrl = audio_codec_new_i2c_ctrl(&es8311_i2c);
+
+    audio_codec_i2c_cfg_t es7210_i2c =
+    {
+        .port = I2C_NUM_0,
+        .addr = ES7210_ADDR,
+        .bus_handle = s_i2c,
+    };
+    const audio_codec_ctrl_if_t *es7210_ctrl = audio_codec_new_i2c_ctrl(&es7210_i2c);
+    ESP_RETURN_ON_FALSE(data_if && es8311_ctrl && es7210_ctrl, ESP_ERR_NO_MEM, TAG, "codec if alloc failed");
+
+    /* 3. 第 2 层芯片驱动：ES8311 仅作 DAC 放音（挂自定义 PCA9557 功放接口），ES7210 选 MIC1+MIC2 */
+    es8311_codec_cfg_t es8311_cfg =
+    {
+        .ctrl_if = es8311_ctrl,
+        .gpio_if = &s_exp_gpio,
+        .codec_mode = ESP_CODEC_DEV_WORK_MODE_DAC,
+        .pa_pin = SPK_PA_PIN,
+        .pa_reverted = false,       /* 高电平打开 NS4150B */
+        .master_mode = false,
+        .use_mclk = true,
+        .hw_gain =
+        {
+            .pa_voltage = 5.0f,         /* 功放由 VBUS 5V 供电 */
+            .codec_dac_voltage = 3.3f,  /* ES8311 由 AU_3V3 供电 */
+        },
+    };
+    const audio_codec_if_t *es8311 = es8311_codec_new(&es8311_cfg);
+    ESP_RETURN_ON_FALSE(es8311 != NULL, ESP_FAIL, TAG, "es8311 codec new failed");
+
+    es7210_codec_cfg_t es7210_cfg =
+    {
+        .ctrl_if = es7210_ctrl,
+        .master_mode = false,
+        .mic_selected = ES7210_SEL_MIC1 | ES7210_SEL_MIC2,
+    };
+    const audio_codec_if_t *es7210 = es7210_codec_new(&es7210_cfg);
+    ESP_RETURN_ON_FALSE(es7210 != NULL, ESP_FAIL, TAG, "es7210 codec new failed");
+
+    /* 4. 第 3 层统一设备句柄：分别封装为扬声器输出与麦克风输入设备 */
+    esp_codec_dev_cfg_t spk_cfg =
+    {
+        .dev_type = ESP_CODEC_DEV_TYPE_OUT,
+        .codec_if = es8311,
+        .data_if = data_if,
+    };
+    esp_codec_dev_cfg_t mic_cfg =
+    {
+        .dev_type = ESP_CODEC_DEV_TYPE_IN,
+        .codec_if = es7210,
+        .data_if = data_if,
+    };
+    *spk = esp_codec_dev_new(&spk_cfg);
+    *mic = esp_codec_dev_new(&mic_cfg);
+    ESP_RETURN_ON_FALSE(*spk != NULL && *mic != NULL, ESP_FAIL, TAG, "codec dev new failed");
+
+    ESP_LOGI(TAG, "Audio ready: I2S0 duplex, ES8311 (0x%02X) + ES7210 (0x%02X)", ES8311_ADDR, ES7210_ADDR);
+    return ESP_OK;
+}
+
+/* ES7210 硬件 PGA 增益按 3 dB 步进，且驱动会把 33 dB 向下取整到 30 dB，此处做对齐修正 */
+static void set_mic_gain(esp_codec_dev_handle_t mic, int db)
+{
+    db = (db / 3) * 3;
+    esp_codec_dev_set_in_gain(mic, db == 33 ? 34.5f : (float)db);
+}
+
 /* 轮询 BOOT 键消抖状态，返回 MUSE_BTN_TALK_* 边沿事件 */
 static unsigned poll_buttons(void)
 {
@@ -486,6 +650,9 @@ static const muse_board_t s_board =
     .set_brightness = set_brightness,
     .panel_sleep = panel_sleep,
     .display_pause = display_pause,
+    .audio_init = audio_init,
+    .mic_slot = -1,         /* 左右双硅麦混音为单声道 */
+    .set_mic_gain = set_mic_gain,
     .poll_buttons = poll_buttons,
 };
 
